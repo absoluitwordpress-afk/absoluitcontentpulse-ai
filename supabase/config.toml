@@ -1,0 +1,7 @@
+project_id = "absoluit-contentpulse"
+
+[functions.lead-webhook]
+verify_jwt = false
+
+[functions.google]
+verify_jwt = true
