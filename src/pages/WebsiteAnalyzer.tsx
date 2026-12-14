@@ -25,7 +25,7 @@ export const WebsiteAnalyzer: React.FC = () => {
   const [selected, setSelected] = useState<WebsitePage | null>(null);
   const [filter, setFilter] = useState('all');
   const q = (params.get('q') || '').toLowerCase();
-  const crawling = crawlJob && (crawlJob.status === 'pending' || crawlJob.status === 'running');
+  const crawling = crawlJob && (crawlJob.status === 'pending' || crawlJob.status === 'running') && Date.now() - new Date(crawlJob.created_at).getTime() < 15 * 60_000;
 
   const addSite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,10 +45,18 @@ export const WebsiteAnalyzer: React.FC = () => {
   const startCrawl = async (websiteId: string, url?: string) => {
     setErr(null); setOk(null);
     try {
-      const r = await callFn('crawl-website', { workspace_id: currentWorkspace!.id, website_id: websiteId, limit, url });
-      setOk(r.already_running ? 'A crawl is already running.' : url ? 'Page analysis started.' : 'Crawl started — pages appear below as they are analyzed.');
+      const base = { workspace_id: currentWorkspace!.id, website_id: websiteId, limit, url };
+      let r = await callFn('crawl-website', base);
+      if (r.already_running) { setOk('A crawl is already running.'); await refresh(); return; }
+      setOk(url ? 'Analyzing page…' : 'Crawl started — pages appear below as they are analyzed.');
+      // each call crawls one small batch; keep calling until the server reports it is done
+      for (let i = 0; i < 60 && !r.done; i++) {
+        await refresh();
+        r = await callFn('crawl-website', { ...base, job_id: r.job_id, queue: r.queue, seen: r.seen, processed: r.processed });
+      }
+      setOk(url ? 'Page analysis finished.' : 'Crawl finished.');
       await refresh();
-    } catch (x: any) { setErr(x.message); }
+    } catch (x: any) { setErr(x.message); await refresh(); }
   };
 
   const removeSite = async () => {
@@ -89,7 +97,7 @@ export const WebsiteAnalyzer: React.FC = () => {
   return (
     <div className="space-y-6">
       <PageHeader icon={Globe} kicker="Crawler & SEO audit" title="Website Analyzer" subtitle="Real crawl of your sitemap and pages (robots.txt respected, private networks blocked). Click a page to inspect what was extracted."
-        actions={<span className="text-xs text-slate-600">Pages: <b className="bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full">{pages.length}</b>{activeWebsite && <> &nbsp;Health: <b>{activeWebsite.health_score}/100</b></>}</span>} />
+        actions={<span className="text-xs text-slate-600">Pages: <b className="bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full">{pages.length}</b>{activeWebsite && <> &nbsp;Health: <b>{activeWebsite.last_crawled_at ? `${activeWebsite.health_score}/100` : '—'}</b></>}</span>} />
 
       <Card className="p-5 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
