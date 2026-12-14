@@ -1,5 +1,7 @@
 name: Deploy Supabase Edge Functions
 
+# Runs on every push that touches supabase/functions, and can be run by hand
+# from the Actions tab ("Run workflow").
 on:
   workflow_dispatch:
   push:
@@ -23,8 +25,9 @@ jobs:
 
       - name: Check the token can see the project
         run: |
-          supabase projects list
-          supabase projects list | grep -q "$PROJECT_REF" || { echo "Project $PROJECT_REF not visible to this token"; exit 1; }
+          out="$(supabase projects list)"
+          echo "$out"
+          grep -q "$PROJECT_REF" <<< "$out" || { echo "Project $PROJECT_REF not visible to this token"; exit 1; }
 
       - name: Set function secrets
         env:
