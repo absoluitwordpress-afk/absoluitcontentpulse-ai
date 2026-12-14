@@ -3,11 +3,16 @@ import { logUsage, requireMember } from '../_shared/auth.ts';
 import { assertPublicUrl, safeFetch } from '../_shared/ssrf.ts';
 import { detectCms, extractPage } from '../_shared/seo.ts';
 
-declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
-
 const HARD_MAX = Number(Deno.env.get('MAX_CRAWL_PAGES_PER_DOMAIN') || 250);
 const CONCURRENCY = Number(Deno.env.get('CRAWLER_CONCURRENCY_LIMIT') || 4);
-const TIME_BUDGET_MS = 110_000;
+// One request crawls a small batch and hands the remaining queue back to the caller,
+// which calls again until done. This keeps every request well inside the Edge Function
+// runtime limits (a single long background job was being killed mid-way).
+const BATCH_BUDGET_MS = 40_000;
+const BATCH_PAGES = 30;
+const MAX_STATE = 5000;
+
+type Db = ReturnType<typeof import('../_shared/auth.ts').serviceClient>;
 
 function parseRobots(txt: string): { disallow: string[]; sitemaps: string[] } {
   const disallow: string[] = [];
@@ -49,23 +54,28 @@ async function readSitemap(url: string, depth = 0, out: Set<string> = new Set())
 
 const SKIP_EXT = /\.(jpe?g|png|gif|webp|svg|ico|pdf|zip|mp4|mp3|css|js|xml|json|woff2?|ttf)(\?|$)/i;
 
-async function runCrawl(db: ReturnType<typeof import('../_shared/auth.ts').serviceClient>, jobId: string, site: Record<string, string>, limit: number, onlyUrl?: string) {
+interface BatchState { queue: string[]; seen: string[]; processed: number; first: boolean; onlyUrl?: string }
+interface BatchResult { done: boolean; queue: string[]; seen: string[]; processed: number }
+
+async function crawlBatch(db: Db, jobId: string, site: Record<string, string>, limit: number, st: BatchState): Promise<BatchResult> {
   const started = Date.now();
   const errors: { url: string; error: string }[] = [];
-  let processed = 0;
+  const onlyUrl = st.onlyUrl;
+  let processed = st.processed;
+  let dequeued = 0;
   try {
-    await db.from('website_crawl_jobs').update({ status: 'running', started_at: new Date().toISOString() }).eq('id', jobId);
-    await db.from('websites').update({ status: 'crawling' }).eq('id', site.id);
+    if (st.first) await db.from('websites').update({ status: 'crawling' }).eq('id', site.id);
     const base = new URL(site.base_url);
     const origin = base.origin;
+    const queue: string[] = [...st.queue];
+    const seen = new Set<string>(st.seen);
 
-    // robots + sitemap discovery
+    // robots + sitemap are re-read on every batch (cheap); this also refills HINTS used to type pages
     let disallow: string[] = [];
     let sitemapUrl: string | null = null;
     let robotsStatus = 'not found';
-    const queue: string[] = [];
     if (onlyUrl) {
-      queue.push(onlyUrl);
+      if (st.first) queue.push(onlyUrl);
     } else {
       try {
         const rob = await safeFetch(`${origin}/robots.txt`);
@@ -86,11 +96,11 @@ async function runCrawl(db: ReturnType<typeof import('../_shared/auth.ts').servi
         }
       }
       if (!sm.size) sitemapUrl = null;
-      queue.push(base.toString(), ...[...sm]);
+      if (st.first) queue.push(base.toString(), ...[...sm]);
     }
 
-    const seen = new Set<string>();
     const norm = (u: string) => { const x = new URL(u); x.hash = ''; return x.toString(); };
+    const sameHost = (n: string) => new URL(n).hostname.replace(/^www\./, '') === base.hostname.replace(/^www\./, '');
     let homepageHtml = '';
     let homepageHeaders: Headers | null = null;
     let homepageTitle = '';
@@ -101,9 +111,8 @@ async function runCrawl(db: ReturnType<typeof import('../_shared/auth.ts').servi
         let n: string;
         try { n = norm(u); } catch { continue; }
         if (seen.has(n) || SKIP_EXT.test(n)) continue;
-        const uo = new URL(n);
-        if (uo.hostname.replace(/^www\./, '') !== base.hostname.replace(/^www\./, '')) continue;
-        if (!allowed(uo.pathname, disallow)) continue;
+        if (!sameHost(n)) continue;
+        if (!allowed(new URL(n).pathname, disallow)) continue;
         seen.add(n);
         return n;
       }
@@ -111,7 +120,7 @@ async function runCrawl(db: ReturnType<typeof import('../_shared/auth.ts').servi
 
     let active = 0;
     const worker = async () => {
-      while (processed < limit && Date.now() - started < TIME_BUDGET_MS) {
+      while (processed < limit && dequeued < BATCH_PAGES && Date.now() - started < BATCH_BUDGET_MS) {
         const url = next();
         if (!url) {
           if (active === 0) return;
@@ -120,6 +129,7 @@ async function runCrawl(db: ReturnType<typeof import('../_shared/auth.ts').servi
         }
         if (processed >= limit) return;
         processed++;
+        dequeued++;
         active++;
         try {
           const r = await safeFetch(url);
@@ -141,9 +151,8 @@ async function runCrawl(db: ReturnType<typeof import('../_shared/auth.ts').servi
           await db.from('website_pages').upsert({
             ...row, website_id: site.id, workspace_id: site.workspace_id, status_code: r.status, updated_at: new Date().toISOString(),
           }, { onConflict: 'website_id,url' });
-          // link discovery when no sitemap (or sitemap small)
+          // link discovery (sites without a sitemap, or with a small one)
           if (!onlyUrl && queue.length < limit) queue.push(...internal_links);
-          await db.from('website_crawl_jobs').update({ pages_processed: processed, pages_discovered: seen.size + queue.length }).eq('id', jobId);
         } catch (e) {
           errors.push({ url, error: e instanceof Error ? e.message : String(e) });
         } finally {
@@ -153,33 +162,60 @@ async function runCrawl(db: ReturnType<typeof import('../_shared/auth.ts').servi
     };
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
 
-    // Aggregate website stats
-    const { data: agg } = await db.from('website_pages').select('seo_score,status_code').eq('website_id', site.id);
-    const okPages = (agg || []).filter((p: { status_code: number }) => p.status_code < 400);
-    const health = okPages.length ? Math.round(okPages.reduce((s: number, p: { seo_score: number }) => s + p.seo_score, 0) / okPages.length) : 0;
-    const upd: Record<string, unknown> = {
-      status: 'active', pages_count: (agg || []).length, health_score: health,
-      last_crawled_at: new Date().toISOString(), updated_at: new Date().toISOString(),
-    };
-    if (!onlyUrl) { upd.robots_txt_status = robotsStatus; upd.sitemap_url = sitemapUrl; }
-    if (homepageHtml && homepageHeaders) upd.cms_type = detectCms(homepageHtml, homepageHeaders);
-    if (homepageTitle) upd.title = homepageTitle;
-    await db.from('websites').update(upd).eq('id', site.id);
+    // what is still worth crawling
+    const keep = new Set<string>();
+    const pending: string[] = [];
+    for (const u of queue) {
+      try {
+        const n = norm(u);
+        if (seen.has(n) || keep.has(n) || SKIP_EXT.test(n) || !sameHost(n) || !allowed(new URL(n).pathname, disallow)) continue;
+        keep.add(n);
+        pending.push(n);
+      } catch { /* skip bad url */ }
+    }
+    const done = !!onlyUrl || processed >= limit || pending.length === 0;
+
+    // keep job progress + accumulated errors
+    const { data: cur } = await db.from('website_crawl_jobs').select('errors').eq('id', jobId).maybeSingle();
+    const allErrors = [...((cur?.errors as { url: string; error: string }[]) || []), ...errors].slice(-100);
     await db.from('website_crawl_jobs').update({
-      status: 'completed', pages_processed: processed, errors, completed_at: new Date().toISOString(),
+      pages_processed: processed, pages_discovered: seen.size + pending.length, errors: allErrors,
     }).eq('id', jobId);
-    await logUsage(db, site.workspace_id, 'crawled_pages', processed);
+
+    if (st.first && !onlyUrl) {
+      const first: Record<string, unknown> = { robots_txt_status: robotsStatus, sitemap_url: sitemapUrl };
+      if (homepageHtml && homepageHeaders) first.cms_type = detectCms(homepageHtml, homepageHeaders);
+      if (homepageTitle) first.title = homepageTitle;
+      await db.from('websites').update(first).eq('id', site.id);
+    }
+
+    if (done) {
+      const { data: agg } = await db.from('website_pages').select('seo_score,status_code').eq('website_id', site.id);
+      const okPages = (agg || []).filter((p: { status_code: number }) => p.status_code < 400);
+      const health = okPages.length ? Math.round(okPages.reduce((s: number, p: { seo_score: number }) => s + p.seo_score, 0) / okPages.length) : 0;
+      await db.from('websites').update({
+        status: 'active', pages_count: (agg || []).length, health_score: health,
+        last_crawled_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      }).eq('id', site.id);
+      await db.from('website_crawl_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id', jobId);
+      await logUsage(db, site.workspace_id, 'crawled_pages', processed);
+      return { done: true, queue: [], seen: [], processed };
+    }
+    return { done: false, queue: pending.slice(0, MAX_STATE), seen: [...seen].slice(0, MAX_STATE), processed };
   } catch (e) {
     await db.from('website_crawl_jobs').update({
       status: 'failed', errors: [...errors, { url: site.base_url, error: e instanceof Error ? e.message : String(e) }], completed_at: new Date().toISOString(),
     }).eq('id', jobId);
     await db.from('websites').update({ status: 'error' }).eq('id', site.id);
+    throw new HttpError(500, `Crawl failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s) => typeof s === 'string').slice(0, MAX_STATE) as string[] : []);
+
 Deno.serve(serveWithErrors(async (req) => {
   const body = await req.json();
-  const { workspace_id, website_id, url, limit } = body as { workspace_id: string; website_id: string; url?: string; limit?: number };
+  const { workspace_id, website_id, url, limit, job_id } = body as { workspace_id: string; website_id: string; url?: string; limit?: number; job_id?: string };
   const ctx = await requireMember(req, workspace_id);
   const { data: site } = await ctx.db.from('websites').select('*').eq('id', website_id).eq('workspace_id', workspace_id).maybeSingle();
   if (!site) throw new HttpError(404, 'Website not found');
@@ -190,14 +226,26 @@ Deno.serve(serveWithErrors(async (req) => {
       throw new HttpError(400, 'URL must belong to the selected website domain');
     }
   }
-  const { data: running } = await ctx.db.from('website_crawl_jobs').select('id,created_at').eq('website_id', website_id).in('status', ['pending', 'running']).order('created_at', { ascending: false }).limit(1);
-  if (running?.length && Date.now() - new Date(running[0].created_at).getTime() < 5 * 60_000) {
-    return json({ job_id: running[0].id, already_running: true });
-  }
-  const { data: job, error } = await ctx.db.from('website_crawl_jobs').insert({ workspace_id, website_id, status: 'pending' }).select('id').single();
-  if (error) throw new HttpError(500, error.message);
   const cap = Math.min(Math.max(Number(limit) || 60, 1), HARD_MAX);
-  const work = runCrawl(ctx.db, job.id, site, url ? 1 : cap, url);
-  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(work); else await work;
-  return json({ job_id: job.id });
+
+  let jobId = job_id;
+  let first = false;
+  if (jobId) {
+    const { data: j } = await ctx.db.from('website_crawl_jobs').select('id,status').eq('id', jobId).eq('website_id', website_id).eq('workspace_id', workspace_id).maybeSingle();
+    if (!j || j.status !== 'running') throw new HttpError(409, 'This crawl is no longer running. Start a new one.');
+  } else {
+    const { data: running } = await ctx.db.from('website_crawl_jobs').select('id,created_at').eq('website_id', website_id).in('status', ['pending', 'running']).order('created_at', { ascending: false }).limit(1);
+    if (running?.length && Date.now() - new Date(running[0].created_at).getTime() < 5 * 60_000) {
+      return json({ job_id: running[0].id, already_running: true });
+    }
+    const { data: job, error } = await ctx.db.from('website_crawl_jobs').insert({ workspace_id, website_id, status: 'running', started_at: new Date().toISOString() }).select('id').single();
+    if (error) throw new HttpError(500, error.message);
+    jobId = job.id;
+    first = true;
+  }
+
+  const out = await crawlBatch(ctx.db, jobId!, site, url ? 1 : cap, {
+    queue: strList(body.queue), seen: strList(body.seen), processed: Number(body.processed) || 0, first, onlyUrl: url,
+  });
+  return json({ job_id: jobId, ...out });
 }));
