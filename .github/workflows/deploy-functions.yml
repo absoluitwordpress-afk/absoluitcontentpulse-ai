@@ -43,8 +43,8 @@ jobs:
 
       - name: Deploy functions
         run: |
-          supabase functions deploy crawl-website ai-generate wordpress google social-oauth competitor-analyze --project-ref "$PROJECT_REF" --use-api
-          supabase functions deploy lead-webhook --no-verify-jwt --project-ref "$PROJECT_REF" --use-api
+          supabase functions deploy crawl-website ai-generate wordpress google social-oauth competitor-analyze --project-ref "$PROJECT_REF" --use-api --yes
+          supabase functions deploy lead-webhook --no-verify-jwt --project-ref "$PROJECT_REF" --use-api --yes
 
       - name: List deployed functions
         run: supabase functions list --project-ref "$PROJECT_REF"
