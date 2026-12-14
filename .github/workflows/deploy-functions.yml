@@ -38,7 +38,7 @@ jobs:
           if [ -n "$ENCRYPTION_KEY" ]; then echo "ENCRYPTION_KEY=$ENCRYPTION_KEY" >> .secrets.env; fi
           if [ -n "$ANTHROPIC_API_KEY" ]; then echo "ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY" >> .secrets.env; fi
           echo "ANTHROPIC_MODEL=claude-sonnet-5-5" >> .secrets.env
-          supabase secrets set --env-file .secrets.env --project-ref "$PROJECT_REF"
+          supabase secrets set --env-file .secrets.env --project-ref "$PROJECT_REF" --yes
           rm -f .secrets.env
 
       - name: Deploy functions
