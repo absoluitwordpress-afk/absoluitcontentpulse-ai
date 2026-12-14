@@ -1,0 +1,47 @@
+name: Deploy Supabase Edge Functions
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "supabase/functions/**"
+      - ".github/workflows/deploy-functions.yml"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      PROJECT_REF: yndmzvgfqycmjyloynmc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Check the token can see the project
+        run: |
+          supabase projects list
+          supabase projects list | grep -q "$PROJECT_REF" || { echo "Project $PROJECT_REF not visible to this token"; exit 1; }
+
+      - name: Set function secrets
+        env:
+          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          : > .secrets.env
+          if [ -n "$ENCRYPTION_KEY" ]; then echo "ENCRYPTION_KEY=$ENCRYPTION_KEY" >> .secrets.env; fi
+          if [ -n "$ANTHROPIC_API_KEY" ]; then echo "ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY" >> .secrets.env; fi
+          echo "ANTHROPIC_MODEL=claude-sonnet-5-5" >> .secrets.env
+          supabase secrets set --env-file .secrets.env --project-ref "$PROJECT_REF"
+          rm -f .secrets.env
+
+      - name: Deploy functions
+        run: |
+          supabase functions deploy crawl-website ai-generate wordpress google social-oauth competitor-analyze --project-ref "$PROJECT_REF" --use-api
+          supabase functions deploy lead-webhook --no-verify-jwt --project-ref "$PROJECT_REF" --use-api
+
+      - name: List deployed functions
+        run: supabase functions list --project-ref "$PROJECT_REF"
